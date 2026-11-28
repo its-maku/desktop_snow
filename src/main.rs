@@ -2,26 +2,27 @@
 
 use rand::Rng;
 use std::cell::RefCell;
-use windows::core::w;
+use std::time::Instant;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, Ellipse, EndPaint, FillRect, GetStockObject, InvalidateRect, Polygon,
-    RoundRect, SelectObject, NULL_PEN, PAINTSTRUCT, PS_SOLID, SRCCOPY, WHITE_BRUSH,
+    DeleteDC, DeleteObject, Ellipse, EndPaint, FillRect, GetStockObject, InvalidateRect, NULL_PEN,
+    PAINTSTRUCT, PS_SOLID, Polygon, RoundRect, SRCCOPY, SelectObject, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F12};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics,
-    GetWindowRect, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer,
-    SetWindowPos, TranslateMessage, HWND_BOTTOM, LWA_COLORKEY, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    GetWindowRect, HWND_BOTTOM, LWA_COLORKEY, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOACTIVATE, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
+    TranslateMessage, WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
+use windows::core::w;
 
 const MAX_SNOW_HEIGHT: f32 = 42.0; // Максимальная высота сугроба
-const PLOW_INTERVAL: u32 = 3600;   // Интервал выезда снегоуборщика (3600 кадров = ~25 сек при 144 FPS)
-const PLOW_SPEED: f32 = 2.6;       // Скорость движения снегоуборщика (пикселей за кадр)
+const PLOW_INTERVAL_SEC: f32 = 120.0; // Интервал выезда снегоуборщика (в секундах)
+const PLOW_SPEED_PX_SEC: f32 = 375.0; // Скорость трактора (пикселей в секунду)
 
 struct Flake {
     x: f32,
@@ -33,10 +34,10 @@ struct Flake {
 
 struct Plow {
     active: bool,
-    x: f32,            // Позиция передней кромки ковша
-    collected: f32,    // Сколько снега скопилось перед ковшом
-    timer: u32,
-    anim_tick: u32,
+    x: f32,         // Позиция передней кромки ковша
+    collected: f32, // Сколько снега скопилось перед ковшом
+    timer_sec: f32, // Таймер в секундах
+    anim_time: f32, // Время для анимации
 }
 
 struct SnowState {
@@ -46,6 +47,7 @@ struct SnowState {
     flakes: Vec<Flake>,
     drift: Vec<f32>,
     plow: Plow,
+    last_frame: Instant,
 }
 
 impl SnowState {
@@ -58,41 +60,46 @@ impl SnowState {
                 x: rng.random_range(0.0..width as f32),
                 y: rng.random_range(0.0..ground_y as f32),
                 size: rng.random_range(2..=4),
-                speed_y: rng.random_range(0.35..1.0),
-                speed_x: rng.random_range(-0.15..0.15),
+                speed_y: rng.random_range(50.0..145.0),
+                speed_x: rng.random_range(-22.0..22.0),
             });
         }
 
-        // Начальный волнистый сугроб
-        let w_usize = width.max(1) as usize;
-        let mut drift = vec![0.0; w_usize];
-        for x in 0..w_usize {
-            let xf = x as f32;
-            let wave1 = (xf * 0.0045).sin() * 7.0;
-            let wave2 = (xf * 0.011 + 1.2).cos() * 4.0;
-            drift[x] = (12.0 + wave1 + wave2).max(2.0);
-        }
+        // Пустой начальный сугроб (снег копится с нуля)
+        let drift = vec![0.0; width.max(1) as usize];
 
         let plow = Plow {
             active: false,
             x: -110.0,
             collected: 0.0,
-            timer: PLOW_INTERVAL / 2, // Первый выезд через ~12 секунд после запуска
-            anim_tick: 0,
+            timer_sec: 0.0,
+            anim_time: 0.0,
         };
 
-        Self { width, height, ground_y, flakes, drift, plow }
+        Self {
+            width,
+            height,
+            ground_y,
+            flakes,
+            drift,
+            plow,
+            last_frame: Instant::now(),
+        }
     }
 
     fn update(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+
         let mut rng = rand::rng();
         let w = self.width as f32;
         let w_len = self.drift.len();
 
         // 1. Обновляем падающие снежинки
         for f in &mut self.flakes {
-            f.y += f.speed_y;
-            f.x += f.speed_x;
+            f.y += f.speed_y * dt;
+            f.x += f.speed_x * dt;
 
             if f.x < 0.0 {
                 f.x += w;
@@ -104,7 +111,7 @@ impl SnowState {
             let surface_y = self.ground_y as f32 - self.drift[ix];
 
             if f.y >= surface_y {
-                let add = f.size as f32 * 0.045;
+                let add = f.size as f32 * 0.017;
                 let radius: isize = 36;
                 for offset in -radius..=radius {
                     let nx = ix as isize + offset;
@@ -122,19 +129,19 @@ impl SnowState {
         }
 
         // 2. Логика снегоуборщика
-        self.plow.anim_tick = self.plow.anim_tick.wrapping_add(1);
+        self.plow.anim_time += dt;
 
         if !self.plow.active {
-            self.plow.timer += 1;
-            if self.plow.timer >= PLOW_INTERVAL {
+            self.plow.timer_sec += dt;
+            if self.plow.timer_sec >= PLOW_INTERVAL_SEC {
                 self.plow.active = true;
                 self.plow.x = -100.0;
                 self.plow.collected = 0.0;
-                self.plow.timer = 0;
+                self.plow.timer_sec = 0.0;
             }
         } else {
             let prev_x = self.plow.x;
-            self.plow.x += PLOW_SPEED;
+            self.plow.x += PLOW_SPEED_PX_SEC * dt;
 
             // Собираем снег, через который прошел ковш
             let start_ix = (prev_x.max(0.0) as usize).min(w_len);
@@ -148,7 +155,6 @@ impl SnowState {
             // Формируем волну сдвигаемого снега прямо перед ковшом
             if self.plow.collected > 0.0 && end_ix < w_len {
                 let mound_width = 55usize;
-                // Высота горки перед ковшом зависит от собранного снега, но ограничена 55 пикселями
                 let peak = (self.plow.collected * 0.012).min(55.0);
                 for offset in 0..mound_width {
                     let idx = end_ix + offset;
@@ -169,7 +175,7 @@ impl SnowState {
             }
         }
 
-        // 3. Мягкое сглаживание контура сугроба (без сглаживания прямо под ковшом)
+        // 3. Мягкое сглаживание контура сугроба
         if w_len > 2 {
             let plow_cut = if self.plow.active {
                 self.plow.x.max(0.0) as usize
@@ -182,7 +188,6 @@ impl SnowState {
                 for i in 1..(w_len - 1) {
                     let curr = self.drift[i];
                     let next = self.drift[i + 1];
-                    // Не размазываем снег обратно на только что расчищенную зону за ковшом
                     if !self.plow.active || i > plow_cut + 2 || i + 15 < plow_cut {
                         self.drift[i] = (prev + curr * 2.0 + next) * 0.25;
                     }
@@ -213,7 +218,7 @@ fn get_taskbar_top(screen_height: i32) -> i32 {
 unsafe fn draw_snowplow(mem_dc: windows::Win32::Graphics::Gdi::HDC, plow: &Plow, ground_y: i32) {
     unsafe {
         let bx = plow.x as i32; // Передняя кромка ковша
-        let bounce = ((plow.anim_tick / 12) % 2) as i32; // Легкая вибрация мотора
+        let bounce = ((plow.anim_time * 12.0) as i32) % 2; // Легкая вибрация мотора
         let base_y = ground_y - bounce;
 
         // 1. Тень под машиной
@@ -238,8 +243,8 @@ unsafe fn draw_snowplow(mem_dc: windows::Win32::Graphics::Gdi::HDC, plow: &Plow,
         SelectObject(mem_dc, glass_brush);
         let _ = RoundRect(mem_dc, bx - 52, base_y - 44, bx - 32, base_y - 28, 5, 5);
 
-        // 4. Мигалка на крыше (мигает каждые ~25 кадров)
-        let beacon_color = if (plow.anim_tick / 25) % 2 == 0 {
+        // 4. Мигалка на крыше
+        let beacon_color = if ((plow.anim_time * 5.0) as i32) % 2 == 0 {
             COLORREF(0x0000D8FF) // Желто-оранжевая вспышка
         } else {
             COLORREF(0x00205090) // Приглушенная
@@ -252,10 +257,22 @@ unsafe fn draw_snowplow(mem_dc: windows::Win32::Graphics::Gdi::HDC, plow: &Plow,
         let blade_brush = CreateSolidBrush(COLORREF(0x0020C0FF)); // Желтый ковш
         SelectObject(mem_dc, blade_brush);
         let blade_pts = [
-            POINT { x: bx - 16, y: base_y - 30 },
-            POINT { x: bx - 4, y: base_y - 30 },
-            POINT { x: bx + 2, y: base_y - 1 },
-            POINT { x: bx - 18, y: base_y - 1 },
+            POINT {
+                x: bx - 16,
+                y: base_y - 30,
+            },
+            POINT {
+                x: bx - 4,
+                y: base_y - 30,
+            },
+            POINT {
+                x: bx + 2,
+                y: base_y - 1,
+            },
+            POINT {
+                x: bx - 18,
+                y: base_y - 1,
+            },
         ];
         let _ = Polygon(mem_dc, &blade_pts);
 
@@ -265,173 +282,186 @@ unsafe fn draw_snowplow(mem_dc: windows::Win32::Graphics::Gdi::HDC, plow: &Plow,
 
         // Заднее большое колесо
         SelectObject(mem_dc, tire_brush);
-let _ = Ellipse(mem_dc, bx - 78, ground_y - 22, bx - 54, ground_y + 1);
-SelectObject(mem_dc, rim_brush);
-let _ = Ellipse(mem_dc, bx - 71, ground_y - 15, bx - 61, ground_y - 5);
-// Переднее колесо
-SelectObject(mem_dc, tire_brush);
-let _ = Ellipse(mem_dc, bx - 42, ground_y - 18, bx - 22, ground_y + 1);
-SelectObject(mem_dc, rim_brush);
-let _ = Ellipse(mem_dc, bx - 36, ground_y - 12, bx - 28, ground_y - 4);
-// Очистка ресурсов GDI
-SelectObject(mem_dc, old_pen);
-SelectObject(mem_dc, old_brush);
-let _ = DeleteObject(shadow_brush);
-let _ = DeleteObject(body_brush);
-let _ = DeleteObject(dark_pen);
-let _ = DeleteObject(cab_brush);
-let _ = DeleteObject(glass_brush);
-let _ = DeleteObject(beacon_brush);
-let _ = DeleteObject(blade_brush);
-let _ = DeleteObject(tire_brush);
-let _ = DeleteObject(rim_brush);
-}
+        let _ = Ellipse(mem_dc, bx - 78, ground_y - 22, bx - 54, ground_y + 1);
+        SelectObject(mem_dc, rim_brush);
+        let _ = Ellipse(mem_dc, bx - 71, ground_y - 15, bx - 61, ground_y - 5);
+        // Переднее колесо
+        SelectObject(mem_dc, tire_brush);
+        let _ = Ellipse(mem_dc, bx - 42, ground_y - 18, bx - 22, ground_y + 1);
+        SelectObject(mem_dc, rim_brush);
+        let _ = Ellipse(mem_dc, bx - 36, ground_y - 12, bx - 28, ground_y - 4);
+        // Очистка ресурсов GDI
+        SelectObject(mem_dc, old_pen);
+        SelectObject(mem_dc, old_brush);
+        let _ = DeleteObject(shadow_brush);
+        let _ = DeleteObject(body_brush);
+        let _ = DeleteObject(dark_pen);
+        let _ = DeleteObject(cab_brush);
+        let _ = DeleteObject(glass_brush);
+        let _ = DeleteObject(beacon_brush);
+        let _ = DeleteObject(blade_brush);
+        let _ = DeleteObject(tire_brush);
+        let _ = DeleteObject(rim_brush);
+    }
 }
 fn main() -> windows::core::Result<()> {
-unsafe {
-let instance = GetModuleHandleW(None)?;
-let class_name = w!("CartoonSnowplowClass");
-let wc = WNDCLASSW {
-lpfnWndProc: Some(wnd_proc),
-hInstance: instance.into(),
-lpszClassName: class_name,
-..Default::default()
-};
-RegisterClassW(&wc);
-let width = GetSystemMetrics(SM_CXSCREEN);
-let height = GetSystemMetrics(SM_CYSCREEN);
-let ground_y = get_taskbar_top(height);
-SNOW.with(|s| *s.borrow_mut() = Some(SnowState::new(width, height, ground_y)));
-let hwnd = CreateWindowExW(
-WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-class_name,
-w!("Desktop Snowplow"),
-WS_POPUP | WS_VISIBLE,
-0,
-0,
-width,
-height,
-None,
-None,
-instance,
-None,
-)?;
-SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, width, height, SWP_NOACTIVATE)?;
-SetLayeredWindowAttributes(hwnd, COLORREF(0x00010101), 0, LWA_COLORKEY)?;
-SetTimer(hwnd, 1, 7, None); // 144 FPS
-let mut msg = MSG::default();
-while GetMessageW(&mut msg, None, 0, 0).into() {
-let _ = TranslateMessage(&msg);
-DispatchMessageW(&msg);
-}
-Ok(())
-}
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class_name = w!("CartoonSnowplowClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: instance.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let width = GetSystemMetrics(SM_CXSCREEN);
+        let height = GetSystemMetrics(SM_CYSCREEN);
+        let ground_y = get_taskbar_top(height);
+        SNOW.with(|s| *s.borrow_mut() = Some(SnowState::new(width, height, ground_y)));
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name,
+            w!("Desktop Snowplow"),
+            WS_POPUP | WS_VISIBLE,
+            0,
+            0,
+            width,
+            height,
+            None,
+            None,
+            instance,
+            None,
+        )?;
+        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, width, height, SWP_NOACTIVATE)?;
+        SetLayeredWindowAttributes(hwnd, COLORREF(0x00010101), 0, LWA_COLORKEY)?;
+        SetTimer(hwnd, 1, 7, None);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Ok(())
+    }
 }
 unsafe extern "system" fn wnd_proc(
-hwnd: HWND,
-msg: u32,
-wparam: WPARAM,
-lparam: LPARAM,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
 ) -> LRESULT {
-unsafe {
-match msg {
-WM_TIMER => {
-if (GetAsyncKeyState(VK_F12.0 as i32) as u16 & 0x8000) != 0 {
-PostQuitMessage(0);
-return LRESULT(0);
-}
-SNOW.with(|s| {
-if let Some(state) = s.borrow_mut().as_mut() {
-state.update();
-}
-});
-let _ = InvalidateRect(hwnd, None, false);
-LRESULT(0)
-}
-WM_PAINT => {
-let mut ps = PAINTSTRUCT::default();
-let hdc = BeginPaint(hwnd, &mut ps);
-SNOW.with(|s| {
-if let Some(state) = &*s.borrow() {
-let mem_dc = CreateCompatibleDC(hdc);
-let mem_bmp = CreateCompatibleBitmap(hdc, state.width, state.height);
-let old_bmp = SelectObject(mem_dc, mem_bmp);
-let bg_brush = CreateSolidBrush(COLORREF(0x00010101));
-let rect = RECT { left: 0, top: 0, right: state.width, bottom: state.height };
-FillRect(mem_dc, &rect, bg_brush);
-let _ = DeleteObject(bg_brush);
-let white_brush = GetStockObject(WHITE_BRUSH);
-let old_brush = SelectObject(mem_dc, white_brush);
-let old_pen = SelectObject(mem_dc, GetStockObject(NULL_PEN));
-// 1. Падающие снежинки
-for f in &state.flakes {
-let x = f.x as i32;
-let y = f.y as i32;
-let _ = Ellipse(mem_dc, x - f.size, y - f.size, x + f.size, y + f.size);
-}
-// 2. Мультяшный сугроб
-if state.drift.iter().any(|&h| h > 0.3) {
-let step = 4usize;
-let mut points = Vec::with_capacity(state.width as usize / step + 4);
-points.push(POINT { x: 0, y: state.ground_y });
-let mut x = 0usize;
-while x < state.drift.len() {
-points.push(POINT {
-x: x as i32,
-y: state.ground_y - state.drift[x].round() as i32,
-});
-x += step;
-}
-if let Some(&last_h) = state.drift.last() {
-points.push(POINT {
-x: state.width,
-y: state.ground_y - last_h.round() as i32,
-});
-}
-points.push(POINT { x: state.width, y: state.ground_y });
-let mut shadow_points = points.clone();
-for (idx, p) in shadow_points[1..points.len() - 1].iter_mut().enumerate() {
-let sample_x = (idx * step).min(state.drift.len() - 1);
-let h = state.drift[sample_x];
-if h > 1.5 {
-p.y -= ((h - 1.5) * 0.25).min(4.0).round() as i32;
-}
-}
-let shadow_brush = CreateSolidBrush(COLORREF(0x00F5DEC4));
-let shadow_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00E8C8A0));
-SelectObject(mem_dc, shadow_brush);
-SelectObject(mem_dc, shadow_pen);
-let _ = Polygon(mem_dc, &shadow_points);
-let snow_brush = CreateSolidBrush(COLORREF(0x00FFFFFF));
-let snow_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00FFF8F0));
-SelectObject(mem_dc, snow_brush);
-SelectObject(mem_dc, snow_pen);
-let _ = Polygon(mem_dc, &points);
-let _ = DeleteObject(shadow_brush);
-let _ = DeleteObject(shadow_pen);
-let _ = DeleteObject(snow_brush);
-let _ = DeleteObject(snow_pen);
-}
-// 3. Рисуем снегоуборщик, если он сейчас на экране
-if state.plow.active {
-draw_snowplow(mem_dc, &state.plow, state.ground_y);
-}
-let _ = BitBlt(hdc, 0, 0, state.width, state.height, mem_dc, 0, 0, SRCCOPY);
-SelectObject(mem_dc, old_pen);
-SelectObject(mem_dc, old_brush);
-SelectObject(mem_dc, old_bmp);
-let _ = DeleteObject(mem_bmp);
-let _ = DeleteDC(mem_dc);
-}
-});
-let _ = EndPaint(hwnd, &ps);
-LRESULT(0)
-}
-WM_DESTROY => {
-PostQuitMessage(0);
-LRESULT(0)
-}
-_ => DefWindowProcW(hwnd, msg, wparam, lparam),
-}
-}
+    unsafe {
+        match msg {
+            WM_TIMER => {
+                if (GetAsyncKeyState(VK_F12.0 as i32) as u16 & 0x8000) != 0 {
+                    PostQuitMessage(0);
+                    return LRESULT(0);
+                }
+                SNOW.with(|s| {
+                    if let Some(state) = s.borrow_mut().as_mut() {
+                        state.update();
+                    }
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                SNOW.with(|s| {
+                    if let Some(state) = &*s.borrow() {
+                        let mem_dc = CreateCompatibleDC(hdc);
+                        let mem_bmp = CreateCompatibleBitmap(hdc, state.width, state.height);
+                        let old_bmp = SelectObject(mem_dc, mem_bmp);
+                        let bg_brush = CreateSolidBrush(COLORREF(0x00010101));
+                        let rect = RECT {
+                            left: 0,
+                            top: 0,
+                            right: state.width,
+                            bottom: state.height,
+                        };
+                        FillRect(mem_dc, &rect, bg_brush);
+                        let _ = DeleteObject(bg_brush);
+                        let white_brush = GetStockObject(WHITE_BRUSH);
+                        let old_brush = SelectObject(mem_dc, white_brush);
+                        let old_pen = SelectObject(mem_dc, GetStockObject(NULL_PEN));
+                        // 1. Падающие снежинки
+                        for f in &state.flakes {
+                            let x = f.x as i32;
+                            let y = f.y as i32;
+                            let _ = Ellipse(mem_dc, x - f.size, y - f.size, x + f.size, y + f.size);
+                        }
+                        // 2. Мультяшный сугроб
+                        if state.drift.iter().any(|&h| h > 0.3) {
+                            let step = 4usize;
+                            let mut points = Vec::with_capacity(state.width as usize / step + 4);
+                            points.push(POINT {
+                                x: 0,
+                                y: state.ground_y,
+                            });
+                            let mut x = 0usize;
+                            while x < state.drift.len() {
+                                points.push(POINT {
+                                    x: x as i32,
+                                    y: state.ground_y - state.drift[x].round() as i32,
+                                });
+                                x += step;
+                            }
+                            if let Some(&last_h) = state.drift.last() {
+                                points.push(POINT {
+                                    x: state.width,
+                                    y: state.ground_y - last_h.round() as i32,
+                                });
+                            }
+                            points.push(POINT {
+                                x: state.width,
+                                y: state.ground_y,
+                            });
+                            let mut shadow_points = points.clone();
+                            for (idx, p) in
+                                shadow_points[1..points.len() - 1].iter_mut().enumerate()
+                            {
+                                let sample_x = (idx * step).min(state.drift.len() - 1);
+                                let h = state.drift[sample_x];
+                                if h > 1.5 {
+                                    p.y -= ((h - 1.5) * 0.25).min(4.0).round() as i32;
+                                }
+                            }
+                            let shadow_brush = CreateSolidBrush(COLORREF(0x00F5DEC4));
+                            let shadow_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00E8C8A0));
+                            SelectObject(mem_dc, shadow_brush);
+                            SelectObject(mem_dc, shadow_pen);
+                            let _ = Polygon(mem_dc, &shadow_points);
+                            let snow_brush = CreateSolidBrush(COLORREF(0x00FFFFFF));
+                            let snow_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00FFF8F0));
+                            SelectObject(mem_dc, snow_brush);
+                            SelectObject(mem_dc, snow_pen);
+                            let _ = Polygon(mem_dc, &points);
+                            let _ = DeleteObject(shadow_brush);
+                            let _ = DeleteObject(shadow_pen);
+                            let _ = DeleteObject(snow_brush);
+                            let _ = DeleteObject(snow_pen);
+                        }
+                        // 3. Рисуем снегоуборщик, если он сейчас на экране
+                        if state.plow.active {
+                            draw_snowplow(mem_dc, &state.plow, state.ground_y);
+                        }
+                        let _ = BitBlt(hdc, 0, 0, state.width, state.height, mem_dc, 0, 0, SRCCOPY);
+                        SelectObject(mem_dc, old_pen);
+                        SelectObject(mem_dc, old_brush);
+                        SelectObject(mem_dc, old_bmp);
+                        let _ = DeleteObject(mem_bmp);
+                        let _ = DeleteDC(mem_dc);
+                    }
+                });
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
 }
